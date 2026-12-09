@@ -18,6 +18,97 @@ var async = require("async");
 var ardsMonitoringService = require("./services/ardsMonitoringService");
 var scheduleWorkerHandler = require("./ScheduleWorkerHandler");
 
+// ---------------------------------------------------------------------------
+// Manual ACW end
+// For CALL slots, After Call Work (AfterWork) never ends automatically.
+// The slot goes back to Available only when the agent ends ACW through
+// PUT .../concurrencyslot/session/:sessionid with State "Available" and one
+// of the reasons below.
+// ---------------------------------------------------------------------------
+var MANUAL_ACW_END_REASONS = ["acw ends", "end acw by agent"];
+var MANUAL_ACW_END_CALLING_PARTY = "EndAcw";
+
+var IsManualAcwEndOnly = function (handlingType) {
+  return !!handlingType && handlingType.toString().toLowerCase() === "call";
+};
+
+var IsManualAcwEndReason = function (reason) {
+  return (
+    !!reason &&
+    MANUAL_ACW_END_REASONS.indexOf(reason.toString().trim().toLowerCase()) > -1
+  );
+};
+
+// Ends an ACW freeze but keeps the slot in AfterWork (used for CALL slots,
+// where only the agent may end ACW). Expects the slot lock to be held.
+var EndSlotFreezeKeepAfterWork = function (
+  logKey,
+  company,
+  tenant,
+  resourceid,
+  slotInfokey,
+  tempObj,
+  vid,
+  lock,
+  callback
+) {
+  var unlock = function () {
+    lock.unlock().catch(function (err) {
+      logger.error(err);
+    });
+  };
+
+  if (!tempObj.FreezeAfterWorkTime) {
+    unlock();
+    callback(null, "Slot not in Freeze, remains in AfterWork State");
+    return;
+  }
+
+  var tagMetaKey = util.format("tagMeta:%s", slotInfokey);
+  redisHandler.GetObj(logKey, tagMetaKey, function (err, ceTags) {
+    if (err || !ceTags) {
+      unlock();
+      callback(err || new Error("Update Redis tags failed"), null);
+      return;
+    }
+    commonMethods.GetSortedCompanyTagArray(ceTags, function (companyTags) {
+      try {
+        scheduleWorkerHandler.endFreeze(company, tenant, resourceid, logKey);
+      } catch (ex) {
+        logger.error("scheduleWorkerHandler.endFreeze Error :: " + ex);
+      }
+
+      tempObj.FreezeAfterWorkTime = false;
+      var tags = [
+        "tenant_" + tempObj.Tenant,
+        "handlingType_" + tempObj.HandlingType,
+        "state_" + tempObj.State,
+        "resourceid_" + tempObj.ResourceId,
+        "slotid_" + tempObj.SlotId,
+        "handlingrequest_" + tempObj.HandlingRequest,
+        "objtype_CSlotInfo",
+      ];
+      redisHandler.SetObj_V_T(
+        logKey,
+        slotInfokey,
+        JSON.stringify(tempObj),
+        companyTags.concat(tags),
+        vid,
+        function (err, reply) {
+          logger.info(
+            "%s Finished EndSlotFreezeKeepAfterWork. Result: %s",
+            logKey,
+            reply
+          );
+          if (err) logger.error(err);
+          unlock();
+          callback(err, reply);
+        }
+      );
+    });
+  });
+};
+
 
 var SetProductivityData = function (
   logKey,
@@ -2027,6 +2118,42 @@ var UpdateSlotStateAvailable = function (
             logger.error(err);
           });
           callback(new Error("Resource in Connected State"), null);
+        } else if (
+          tempObj.State === "AfterWork" &&
+          IsManualAcwEndOnly(tempObj.HandlingType) &&
+          callingParty !== MANUAL_ACW_END_CALLING_PARTY
+        ) {
+          if (callingParty === "endFreeze") {
+            // End the freeze only; the agent must still end ACW manually.
+            logger.info(
+              "endFreeze:: CALL slot stays in AfterWork until agent ends ACW"
+            );
+            EndSlotFreezeKeepAfterWork(
+              logKey,
+              company,
+              tenant,
+              resourceid,
+              slotInfokey,
+              tempObj,
+              vid,
+              lock,
+              callback
+            );
+          } else {
+            logger.info(
+              "Reject Available Request:: %s - CALL slot in AfterWork, waiting for agent to end ACW",
+              callingParty
+            );
+            lock.unlock().catch(function (err) {
+              logger.error(err);
+            });
+            callback(
+              new Error(
+                "Resource in AfterWork State, ACW must be ended by the agent"
+              ),
+              null
+            );
+          }
         } else {
           if (tempObj.State !== "Available") {
             logger.info("Set Available");
@@ -2837,6 +2964,11 @@ var UpdateSlotStateCompleted = function (
         logger.info(
           "******************Update Slot State 'AfreWork', Slot already in Afterwork State"
         );
+      } else if (IsManualAcwEndOnly(handlingType)) {
+        logger.info(
+          "%s AfterWorkStart: CALL slot - no auto Available timer, waiting for agent to end ACW",
+          logKey
+        );
       } else {
         var slotInfokey = util.format(
           "CSlotInfo:%s:%s:%s:%s:%s",
@@ -3326,7 +3458,10 @@ var UpdateSlotStateBySessionId = function (
                   break;
 
                 case "Available":
-                  if (reason === "End ACW by Agent") otherInfo = "AfterWork";
+                  // "ACW ENDS" / "End ACW by Agent" are the only requests
+                  // allowed to move a CALL slot out of AfterWork.
+                  var isManualAcwEnd = IsManualAcwEndReason(reason);
+                  if (isManualAcwEnd) otherInfo = "AfterWork";
                   try {
 
                     var slotInfokey = util.format(
@@ -3343,8 +3478,10 @@ var UpdateSlotStateBySessionId = function (
                         logger.info(record);
                         var tempObj = JSON.parse(record);
                         if (record && tempObj.sessionid == sessionid) {
+                        // Do not call callback here: UpdateSlotStateAvailable
+                        // below sends the response (avoids a double response).
                         redisHandler.RemoveObj(logKey, slotInfokey, function (err, result) {
-                          callback(err, result);
+                          if (err) logger.error(err);
                         });
 
                       }
@@ -3366,7 +3503,7 @@ var UpdateSlotStateBySessionId = function (
                     cs.SlotId,
                     reason,
                     otherInfo,
-                    "Available",
+                    isManualAcwEnd ? MANUAL_ACW_END_CALLING_PARTY : "Available",
                     function (err, result) {
                       callback(err, result);
                     }
