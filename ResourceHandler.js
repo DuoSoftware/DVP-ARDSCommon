@@ -28,6 +28,19 @@ var scheduleWorkerHandler = require("./ScheduleWorkerHandler");
 var MANUAL_ACW_END_REASONS = ["acw ends", "end acw by agent"];
 var MANUAL_ACW_END_CALLING_PARTY = "EndAcw";
 
+// Fallback in case the agent's ACW-end request never arrives (network
+// error or delay). Once the configured ACW time has passed:
+//  - agent online  -> slot goes to Available MANUAL_ACW_FALLBACK_GRACE_MS later
+//  - agent offline -> resource set to NotAvailable/ACWTimeout, slot freed
+var MANUAL_ACW_FALLBACK_CALLING_PARTY = "AcwFallback";
+var MANUAL_ACW_FALLBACK_GRACE_MS = 5000;
+var MANUAL_ACW_FALLBACK_OFFLINE_REASON = "ACWTimeout";
+var DEFAULT_ACW_TIME_SECONDS = 10;
+var MANUAL_ACW_FALLBACK_MAX_ATTEMPTS = 3;
+// Extra time allowed after MaxFreezeTime before a Freeze is treated as
+// lost (e.g. the freeze-end cron call never came back).
+var MANUAL_ACW_FREEZE_EXTRA_MS = 30000;
+
 var IsManualAcwEndOnly = function (handlingType) {
   return !!handlingType && handlingType.toString().toLowerCase() === "call";
 };
@@ -37,6 +50,366 @@ var IsManualAcwEndReason = function (reason) {
     !!reason &&
     MANUAL_ACW_END_REASONS.indexOf(reason.toString().trim().toLowerCase()) > -1
   );
+};
+
+// Calling parties allowed to move a CALL slot out of AfterWork.
+var CanEndManualAcw = function (callingParty) {
+  return (
+    callingParty === MANUAL_ACW_END_CALLING_PARTY ||
+    callingParty === MANUAL_ACW_FALLBACK_CALLING_PARTY
+  );
+};
+
+var GetAcwTimeoutKey = function (company, tenant, resourceid) {
+  return util.format("AcwTimeoutKey:%s:%s:%s", company, tenant, resourceid);
+};
+
+// Online check based on the resource data kept in Redis:
+// logged in (Resource key exists), still logged in to CALL, and the
+// resource state is not Offline / UnRegister.
+// callback(isOnline, resourceObj) - resourceObj is null when not logged in.
+var IsResourceOnline = function (logKey, company, tenant, resourceid, callback) {
+  var resourceKey = util.format("Resource:%s:%s:%s", company, tenant, resourceid);
+  var stateKey = util.format("ResourceState:%s:%s:%s", company, tenant, resourceid);
+
+  // Two separate reads (not MGET) so this also works in Redis cluster mode.
+  redisHandler.GetObj(logKey, resourceKey, function (err, resourceStr) {
+    if (err || !resourceStr) {
+      if (err) logger.error(err);
+      callback(false, null);
+      return;
+    }
+    redisHandler.GetObj(logKey, stateKey, function (stateErr, stateStr) {
+      if (stateErr) logger.error(stateErr);
+
+      var resourceObj = null;
+      var stateObj = null;
+      try {
+        resourceObj = JSON.parse(resourceStr);
+        stateObj = stateStr ? JSON.parse(stateStr) : null;
+      } catch (ex) {
+        logger.error("%s IsResourceOnline parse error :: %s", logKey, ex);
+        callback(false, resourceObj);
+        return;
+      }
+
+      var hasCallTask =
+        !!resourceObj &&
+        Array.isArray(resourceObj.LoginTasks) &&
+        resourceObj.LoginTasks.indexOf("CALL") > -1;
+      var stateOnline =
+        !!stateObj &&
+        stateObj.Mode !== "Offline" &&
+        !(stateObj.State === "NotAvailable" && stateObj.Reason === "UnRegister");
+
+      callback(hasCallTask && stateOnline, resourceObj);
+    });
+  });
+};
+
+// Reads the CALL slot and checks it is still in AfterWork for this session.
+// callback(slotObj) - slotObj is null when there is nothing left to do.
+var GetPendingAcwSlot = function (
+  logKey,
+  company,
+  tenant,
+  handlingType,
+  resourceid,
+  slotid,
+  sessionid,
+  callback
+) {
+  var acwTimeoutKey = GetAcwTimeoutKey(company, tenant, resourceid);
+  redisHandler.GetObj(logKey, acwTimeoutKey, function (err, record) {
+    var acwInfo = null;
+    try {
+      acwInfo = record ? JSON.parse(record) : null;
+    } catch (ex) {
+      logger.error(ex);
+    }
+    // Key removed (agent ended ACW) or replaced by a newer session.
+    if (err || !acwInfo || acwInfo.sessionid != sessionid) {
+      callback(null);
+      return;
+    }
+
+    var slotInfokey = util.format(
+      "CSlotInfo:%s:%s:%s:%s:%s",
+      company,
+      tenant,
+      resourceid,
+      handlingType,
+      slotid
+    );
+    redisHandler.GetObj(logKey, slotInfokey, function (err, slotStr) {
+      var slotObj = null;
+      try {
+        slotObj = slotStr ? JSON.parse(slotStr) : null;
+      } catch (ex) {
+        logger.error(ex);
+      }
+      if (
+        err ||
+        !slotObj ||
+        slotObj.State !== "AfterWork" ||
+        slotObj.HandlingRequest != sessionid
+      ) {
+        redisHandler.RemoveObj(logKey, acwTimeoutKey, function () {});
+        callback(null);
+        return;
+      }
+      callback(slotObj);
+    });
+  });
+};
+
+// Removes AcwTimeoutKey only if it still belongs to this session.
+var RemoveAcwTimeoutKeyForSession = function (logKey, company, tenant, resourceid, sessionid) {
+  var acwTimeoutKey = GetAcwTimeoutKey(company, tenant, resourceid);
+  redisHandler.GetObj(logKey, acwTimeoutKey, function (err, record) {
+    var acwInfo = null;
+    try {
+      acwInfo = record ? JSON.parse(record) : null;
+    } catch (ex) {
+      logger.error(ex);
+    }
+    if (acwInfo && acwInfo.sessionid == sessionid) {
+      redisHandler.RemoveObj(logKey, acwTimeoutKey, function () {});
+    }
+  });
+};
+
+var ReleaseAcwSlotByFallback = function (
+  logKey,
+  company,
+  tenant,
+  handlingType,
+  resourceid,
+  slotid,
+  sessionid,
+  attempt
+) {
+  attempt = attempt || 1;
+  UpdateSlotStateAvailable(
+    logKey,
+    company,
+    tenant,
+    handlingType,
+    resourceid,
+    slotid,
+    "",
+    "AfterWork",
+    MANUAL_ACW_FALLBACK_CALLING_PARTY,
+    function (err, result) {
+      var nothingToDo =
+        err && /Already in Available|not in AfterWork/i.test(err.message || "");
+      if (!err || nothingToDo) {
+        // Key is removed only once the slot has really left AfterWork, so a
+        // failed update can still be retried.
+        RemoveAcwTimeoutKeyForSession(logKey, company, tenant, resourceid, sessionid);
+        logger.info(
+          "%s ACW fallback: %s",
+          logKey,
+          err ? "slot already left AfterWork" : "slot set to Available"
+        );
+        return;
+      }
+
+      logger.error(
+        "%s ACW fallback: set slot Available failed (attempt %d/%d) :: %s",
+        logKey,
+        attempt,
+        MANUAL_ACW_FALLBACK_MAX_ATTEMPTS,
+        err
+      );
+      if (attempt >= MANUAL_ACW_FALLBACK_MAX_ATTEMPTS) {
+        logger.error(
+          "%s ACW fallback: giving up for session %s, slot stays in AfterWork",
+          logKey,
+          sessionid
+        );
+        return;
+      }
+      setTimeout(function () {
+        GetPendingAcwSlot(
+          logKey,
+          company,
+          tenant,
+          handlingType,
+          resourceid,
+          slotid,
+          sessionid,
+          function (pendingSlot) {
+            if (pendingSlot) {
+              ReleaseAcwSlotByFallback(
+                logKey,
+                company,
+                tenant,
+                handlingType,
+                resourceid,
+                slotid,
+                sessionid,
+                attempt + 1
+              );
+            }
+          }
+        );
+      }, MANUAL_ACW_FALLBACK_GRACE_MS);
+    }
+  );
+};
+
+// Runs when the ACW time is over and the agent's ACW-end request has not arrived.
+var RunManualAcwFallback = function (
+  logKey,
+  company,
+  tenant,
+  handlingType,
+  resourceid,
+  slotid,
+  sessionid,
+  acwTimeMs,
+  startedAt
+) {
+  GetPendingAcwSlot(
+    logKey,
+    company,
+    tenant,
+    handlingType,
+    resourceid,
+    slotid,
+    sessionid,
+    function (slotObj) {
+      if (!slotObj) {
+        logger.info("%s ACW fallback: ACW already ended for session %s", logKey, sessionid);
+        return;
+      }
+
+      if (slotObj.FreezeAfterWorkTime) {
+        var maxFreezeMs = (parseInt(slotObj.MaxFreezeTime) || 0) * 1000;
+        var freezeLimitMs = acwTimeMs + maxFreezeMs + MANUAL_ACW_FREEZE_EXTRA_MS;
+        if (Date.now() - startedAt < freezeLimitMs) {
+          // Agent extended ACW with Freeze: check again later.
+          logger.info("%s ACW fallback: slot in Freeze, checking again in %d ms", logKey, acwTimeMs);
+          setTimeout(function () {
+            RunManualAcwFallback(logKey, company, tenant, handlingType, resourceid, slotid, sessionid, acwTimeMs, startedAt);
+          }, acwTimeMs);
+          return;
+        }
+        // Freeze should have ended by now (freeze-end call lost): continue.
+        logger.warn
+          ? logger.warn("%s ACW fallback: Freeze exceeded MaxFreezeTime, releasing", logKey)
+          : logger.info("%s ACW fallback: Freeze exceeded MaxFreezeTime, releasing", logKey);
+      }
+
+      IsResourceOnline(logKey, company, tenant, resourceid, function (isOnline, resourceObj) {
+        if (isOnline) {
+          logger.info(
+            "%s ACW fallback: agent online, slot goes to Available in %d ms",
+            logKey,
+            MANUAL_ACW_FALLBACK_GRACE_MS
+          );
+          setTimeout(function () {
+            // The agent's request may still arrive during the grace period.
+            GetPendingAcwSlot(
+              logKey,
+              company,
+              tenant,
+              handlingType,
+              resourceid,
+              slotid,
+              sessionid,
+              function (pendingSlot) {
+                if (!pendingSlot) {
+                  logger.info("%s ACW fallback: ACW ended during grace period", logKey);
+                  return;
+                }
+                ReleaseAcwSlotByFallback(logKey, company, tenant, handlingType, resourceid, slotid, sessionid);
+              }
+            );
+          }, MANUAL_ACW_FALLBACK_GRACE_MS);
+          return;
+        }
+
+        if (!resourceObj) {
+          // Agent is logged out: just free the slot.
+          logger.info("%s ACW fallback: agent not logged in, freeing slot", logKey);
+          ReleaseAcwSlotByFallback(logKey, company, tenant, handlingType, resourceid, slotid, sessionid);
+          return;
+        }
+
+        // Agent logged in but offline: block routing first, then free the slot.
+        logger.info(
+          "%s ACW fallback: agent offline, setting NotAvailable/%s",
+          logKey,
+          MANUAL_ACW_FALLBACK_OFFLINE_REASON
+        );
+        resourceStateMapper.SetResourceState(
+          logKey,
+          resourceObj.Company,
+          resourceObj.Tenant,
+          resourceObj.BusinessUnit,
+          resourceObj.ResourceId,
+          resourceObj.UserName,
+          "NotAvailable",
+          MANUAL_ACW_FALLBACK_OFFLINE_REASON,
+          function (err) {
+            if (err) {
+              logger.error("%s ACW fallback: SetResourceState failed :: %s", logKey, err);
+            }
+            ReleaseAcwSlotByFallback(logKey, company, tenant, handlingType, resourceid, slotid, sessionid);
+          }
+        );
+      });
+    }
+  );
+};
+
+// Starts the fallback timer for a CALL slot that has just entered AfterWork.
+var StartManualAcwFallback = function (
+  logKey,
+  company,
+  tenant,
+  handlingType,
+  resourceid,
+  slotid,
+  sessionid
+) {
+  var slotInfokey = util.format(
+    "CSlotInfo:%s:%s:%s:%s:%s",
+    company,
+    tenant,
+    resourceid,
+    handlingType,
+    slotid
+  );
+  redisHandler.GetObj(logKey, slotInfokey, function (err, slotStr) {
+    var acwTime = DEFAULT_ACW_TIME_SECONDS;
+    try {
+      var slotObj = slotStr ? JSON.parse(slotStr) : null;
+      var configured = slotObj ? parseInt(slotObj.MaxAfterWorkTime) : 0;
+      if (configured > 0) acwTime = configured;
+    } catch (ex) {
+      logger.error(ex);
+    }
+    var acwTimeMs = acwTime * 1000;
+    var startedAt = Date.now();
+
+    addAcwProcessingKey(logKey, company, tenant, resourceid, sessionid);
+    logger.info(
+      "%s ACW fallback scheduled in %d ms for session %s",
+      logKey,
+      acwTimeMs,
+      sessionid
+    );
+    setTimeout(function () {
+      try {
+        RunManualAcwFallback(logKey, company, tenant, handlingType, resourceid, slotid, sessionid, acwTimeMs, startedAt);
+      } catch (ex) {
+        logger.error("%s ACW fallback error :: %s", logKey, ex);
+      }
+    }, acwTimeMs);
+  });
 };
 
 // Ends an ACW freeze but keeps the slot in AfterWork (used for CALL slots,
@@ -2075,6 +2448,7 @@ var UpdateSlotStateAvailable = function (
       } else {
         var tempObj = JSON.parse(obj);
         var tempObjCopy = deepcopy(tempObj);
+        var isAcwEndRequest = CanEndManualAcw(callingParty);
         logger.info(
           "=========================================================================================="
         );
@@ -2118,10 +2492,31 @@ var UpdateSlotStateAvailable = function (
             logger.error(err);
           });
           callback(new Error("Resource in Connected State"), null);
+        } else if (isAcwEndRequest && tempObj.State === "Available") {
+          // Duplicate / late ACW-end (e.g. client retry after a network
+          // error, or the fallback already ran): nothing to do, report OK.
+          logger.info("%s %s:: Slot already Available", logKey, callingParty);
+          lock.unlock().catch(function (err) {
+            logger.error(err);
+          });
+          callback(null, "Slot Already in Available State");
+        } else if (isAcwEndRequest && tempObj.State !== "AfterWork") {
+          // A late ACW-end must never free a slot that is now handling a
+          // new request (Reserved / Connected).
+          logger.info(
+            "%s Reject Available Request:: %s - slot in %s, not in AfterWork",
+            logKey,
+            callingParty,
+            tempObj.State
+          );
+          lock.unlock().catch(function (err) {
+            logger.error(err);
+          });
+          callback(new Error("Slot not in AfterWork State"), null);
         } else if (
           tempObj.State === "AfterWork" &&
           IsManualAcwEndOnly(tempObj.HandlingType) &&
-          callingParty !== MANUAL_ACW_END_CALLING_PARTY
+          !isAcwEndRequest
         ) {
           if (callingParty === "endFreeze") {
             // End the freeze only; the agent must still end ACW manually.
@@ -2306,6 +2701,11 @@ var UpdateSlotStateAvailable = function (
         }
       }
     });
+  }, function (lockErr) {
+    // Lock could not be taken: report it so callers (e.g. the ACW
+    // fallback) can retry instead of waiting forever.
+    logger.error("%s UpdateSlotStateAvailable lock failed :: %s", logKey, lockErr);
+    callback(lockErr || new Error("Slot lock failed"), null);
   });
 };
 
@@ -2966,8 +3366,17 @@ var UpdateSlotStateCompleted = function (
         );
       } else if (IsManualAcwEndOnly(handlingType)) {
         logger.info(
-          "%s AfterWorkStart: CALL slot - no auto Available timer, waiting for agent to end ACW",
+          "%s AfterWorkStart: CALL slot - waiting for agent to end ACW (fallback timer started)",
           logKey
+        );
+        StartManualAcwFallback(
+          logKey,
+          company,
+          tenant,
+          handlingType,
+          resourceid,
+          slotid,
+          sessionid
         );
       } else {
         var slotInfokey = util.format(
@@ -3476,8 +3885,8 @@ var UpdateSlotStateBySessionId = function (
                         logger.info("End ACW by Agent")
                         logger.info(sessionid);
                         logger.info(record);
-                        var tempObj = JSON.parse(record);
-                        if (record && tempObj.sessionid == sessionid) {
+                        var tempObj = record ? JSON.parse(record) : null;
+                        if (tempObj && tempObj.sessionid == sessionid) {
                         // Do not call callback here: UpdateSlotStateAvailable
                         // below sends the response (avoids a double response).
                         redisHandler.RemoveObj(logKey, slotInfokey, function (err, result) {
